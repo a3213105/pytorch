@@ -5,6 +5,10 @@
 #include <ATen/Parallel.h>
 #include <ATen/TensorIterator.h>
 #include <ATen/cpu/vec/vec.h>
+
+#include <algorithm>
+#include <cstdint>
+#include <cstring>
 #include <ATen/native/UpSample.h>
 #include <ATen/native/cpu/utils.h>
 #include <c10/util/irange.h>
@@ -1653,6 +1657,14 @@ struct HelperInterpInterArea : public HelperInterpBase {
 
 };
 
+// AVX-512BW uint8 bilinear resize (both axes resized), integrated from the
+// pytorch_resize_all4 benchmark. Include-bare fragment: the functions live in
+// this anonymous namespace on purpose (internal linkage; this file is
+// compiled once per CPU capability variant).
+#if defined(CPU_CAPABILITY_AVX512)
+#include <ATen/native/cpu/UpSampleBilinearAVX512BW.h>
+#endif
+
 // Generic upsampling interpolation kernel for N-d case.
 // Input is assumed to be like NCHW, NCL, NCKHW - interpolated spatial dimension
 // are those from the end up to batch size N and number of channels C.
@@ -2060,6 +2072,54 @@ void upsample_bilinear2d_kernel_impl(
     std::optional<double> scales_w) {
 
   if (input.dtype() == at::kByte) {
+    #if defined(CPU_CAPABILITY_AVX512)
+      // Try the AVX-512BW two-pass kernel (bit-identical to the AVX2
+      // convolution; integrated from the pytorch_resize_all4 benchmark) before
+      // falling back to it. It covers C<=4 with both spatial axes resized, in
+      // contiguous or channels-last layouts, and only on CPUs that actually
+      // have AVX512BW at runtime.
+      {
+        const int64_t nch = input.size(1);
+        const bool both_axes =
+            input.size(2) != output.size(2) && input.size(3) != output.size(3);
+        // The channels-last vector path de-interleaves 3- or 4-byte pixels
+        // (64-bit gather + byte shifts), so it is only correct for C=3/4;
+        // everything else falls back to the AVX2 kernel below.
+        if (upsample_cpu_has_avx512bw() && nch >= 1 && nch <= 4 && both_axes) {
+          const bool hwc =
+              input.is_contiguous(at::MemoryFormat::ChannelsLast) &&
+              output.is_contiguous(at::MemoryFormat::ChannelsLast) &&
+              (nch == 3 || nch == 4) && nch * input.size(3) >= 8;
+          const bool chw =
+              !hwc && input.is_contiguous() && output.is_contiguous() &&
+              input.size(3) >= 4;
+          if (hwc || chw) {
+            auto hx = HelperInterpLinear::compute_index_ranges_int16_weights(
+                /*input_size=*/input.size(3),
+                /*output_size=*/output.size(3),
+                /*stride=*/hwc ? nch : 1,
+                /*ndims=*/4,
+                /*reshape_dim=*/3,
+                /*align_corners=*/align_corners,
+                /*opt_scale=*/scales_w,
+                /*antialias=*/false,
+                /*align_i32=*/true);
+            auto hy = HelperInterpLinear::compute_index_ranges_int16_weights(
+                /*input_size=*/input.size(2),
+                /*output_size=*/output.size(2),
+                /*stride=*/hwc ? nch * output.size(3) : output.size(3),
+                /*ndims=*/4,
+                /*reshape_dim=*/2,
+                /*align_corners=*/align_corners,
+                /*opt_scale=*/scales_h,
+                /*antialias=*/false,
+                /*align_i32=*/true);
+            upsample_avx512bw_bilinear_uint8(input, output, hwc, hx, hy);
+            return;
+          }
+        }
+      }
+    #endif  // CPU_CAPABILITY_AVX512
     #ifdef CPU_CAPABILITY_AVX2
       if (input.size(1) <= 4) {
         return upsample_avx_bilinear_bicubic_uint8<scale_t, HelperInterpLinear>(input,
@@ -2441,7 +2501,15 @@ REGISTER_DISPATCH(upsample_nearest3d_kernel, &upsample_nearest3d_kernel_impl)
 REGISTER_DISPATCH(_upsample_nearest_exact3d_kernel, &_upsample_nearest_exact3d_kernel_impl)
 
 REGISTER_DISPATCH(upsample_linear1d_kernel, &upsample_linear1d_kernel_impl)
+#if defined(CPU_CAPABILITY_AVX512)
+// REGISTER_DISPATCH deliberately registers a nullptr AVX512 stub (see
+// DispatchStub.h: "REGISTER_DISPATCH now dispatches an AVX512 kernel to
+// nullptr"). Register the real implementation so the dispatcher can reach the
+// AVX-512BW uint8 bilinear kernel defined above.
+ALSO_REGISTER_AVX512_DISPATCH(upsample_bilinear2d_kernel, &upsample_bilinear2d_kernel_impl)
+#else
 REGISTER_DISPATCH(upsample_bilinear2d_kernel, &upsample_bilinear2d_kernel_impl)
+#endif
 REGISTER_DISPATCH(_upsample_bilinear2d_aa_kernel, &upsample_bilinear2d_aa_kernel_impl)
 REGISTER_DISPATCH(_upsample_bilinear2d_aa_backward_kernel, &upsample_bilinear2d_aa_backward_kernel_impl)
 REGISTER_DISPATCH(upsample_trilinear3d_kernel, &upsample_trilinear3d_kernel_impl)
